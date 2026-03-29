@@ -1,11 +1,12 @@
 import React from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { Toaster } from 'sonner';
 import { AuthProvider, useAuth } from './context/AuthContext';
 
 // Pages
 import Login from './pages/Login';
 import Register from './pages/Register';
+import AuthCallback from './pages/AuthCallback';
 import DashboardLayout from './layouts/DashboardLayout';
 import Overview from './pages/Overview';
 import Analytics from './pages/Analytics';
@@ -24,6 +25,12 @@ import './index.css';
 // Protected Route wrapper
 function ProtectedRoute({ children }) {
   const { user, loading } = useAuth();
+  const location = useLocation();
+
+  // If user data passed from AuthCallback, skip auth check
+  if (location.state?.user) {
+    return children;
+  }
 
   if (loading) {
     return (
@@ -59,7 +66,15 @@ function PublicRoute({ children }) {
   return children;
 }
 
-function AppRoutes() {
+// Main router component
+function AppRouter() {
+  const location = useLocation();
+
+  // Check URL fragment (not query params) for session_id - process FIRST before checking existing session
+  if (location.hash?.includes('session_id=')) {
+    return <AuthCallback />;
+  }
+
   return (
     <Routes>
       {/* Public Routes */}
@@ -104,7 +119,7 @@ function App() {
             },
           }}
         />
-        <AppRoutes />
+        <AppRouter />
       </AuthProvider>
     </BrowserRouter>
   );

@@ -1,5 +1,21 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
+import {
+  DndContext,
+  closestCenter,
+  KeyboardSensor,
+  PointerSensor,
+  useSensor,
+  useSensors,
+} from '@dnd-kit/core';
+import {
+  arrayMove,
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
 import { 
   Plus, 
   Trash, 
@@ -7,9 +23,7 @@ import {
   Link as LinkIcon,
   DotsSixVertical,
   Eye,
-  EyeSlash,
   Globe,
-  X
 } from '@phosphor-icons/react';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -19,6 +33,89 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../components/
 import { toast } from 'sonner';
 
 const API = process.env.REACT_APP_BACKEND_URL;
+
+// Sortable Link Item Component
+function SortableLinkItem({ link, onEdit, onDelete, onToggle }) {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id: link.id });
+
+  const style = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    opacity: isDragging ? 0.5 : 1,
+  };
+
+  return (
+    <div
+      ref={setNodeRef}
+      style={style}
+      className={`bg-zinc-900/50 backdrop-blur-xl border border-zinc-800/50 rounded-2xl p-4 card-interactive ${
+        !link.enabled ? 'opacity-50' : ''
+      } ${isDragging ? 'z-50 shadow-xl' : ''}`}
+      data-testid={`link-item-${link.id}`}
+    >
+      <div className="flex items-center gap-4">
+        {/* Drag Handle */}
+        <button
+          {...attributes}
+          {...listeners}
+          className="p-1 text-zinc-500 hover:text-zinc-300 cursor-grab active:cursor-grabbing touch-none"
+          data-testid={`drag-handle-${link.id}`}
+        >
+          <DotsSixVertical size={20} />
+        </button>
+
+        {/* Icon */}
+        <div className="w-10 h-10 rounded-lg bg-zinc-800/50 flex items-center justify-center flex-shrink-0">
+          <Globe size={20} className="text-violet-400" />
+        </div>
+
+        {/* Content */}
+        <div className="flex-1 min-w-0">
+          <p className="font-medium text-zinc-100 truncate">{link.title}</p>
+          <p className="text-sm text-zinc-500 truncate">{link.url}</p>
+        </div>
+
+        {/* Clicks */}
+        <div className="hidden sm:flex items-center gap-1 text-zinc-500 text-sm">
+          <Eye size={16} />
+          <span>{link.clicks || 0}</span>
+        </div>
+
+        {/* Toggle */}
+        <Switch
+          checked={link.enabled}
+          onCheckedChange={() => onToggle(link)}
+          data-testid={`toggle-link-${link.id}`}
+        />
+
+        {/* Actions */}
+        <div className="flex gap-1">
+          <button
+            onClick={() => onEdit(link)}
+            className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 transition-colors"
+            data-testid={`edit-link-${link.id}`}
+          >
+            <PencilSimple size={18} />
+          </button>
+          <button
+            onClick={() => onDelete(link.id)}
+            className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-400 hover:text-rose-400 transition-colors"
+            data-testid={`delete-link-${link.id}`}
+          >
+            <Trash size={18} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export default function Links() {
   const [links, setLinks] = useState([]);
@@ -31,6 +128,17 @@ export default function Links() {
     icon: 'link',
     enabled: true
   });
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: {
+        distance: 8,
+      },
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    })
+  );
 
   useEffect(() => {
     fetchLinks();
@@ -46,6 +154,31 @@ export default function Links() {
       setLoading(false);
     }
   };
+
+  const handleDragEnd = useCallback(async (event) => {
+    const { active, over } = event;
+
+    if (active.id !== over?.id) {
+      const oldIndex = links.findIndex((link) => link.id === active.id);
+      const newIndex = links.findIndex((link) => link.id === over.id);
+
+      const newLinks = arrayMove(links, oldIndex, newIndex);
+      setLinks(newLinks);
+
+      // Save new order to backend
+      try {
+        await axios.post(
+          `${API}/api/links/reorder`,
+          { link_ids: newLinks.map(l => l.id) },
+          { withCredentials: true }
+        );
+        toast.success('Links reordered');
+      } catch (error) {
+        toast.error('Failed to save order');
+        fetchLinks(); // Revert on error
+      }
+    }
+  }, [links]);
 
   const handleOpenModal = (link = null) => {
     if (link) {
@@ -117,7 +250,7 @@ export default function Links() {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-3xl font-outfit font-bold text-zinc-50">Links</h1>
-          <p className="text-zinc-400 mt-1">Manage the links on your bio page.</p>
+          <p className="text-zinc-400 mt-1">Drag and drop to reorder your links.</p>
         </div>
         <Button onClick={() => handleOpenModal()} className="btn-primary flex items-center gap-2" data-testid="add-link-btn">
           <Plus size={18} />
@@ -138,66 +271,25 @@ export default function Links() {
           </Button>
         </div>
       ) : (
-        <div className="space-y-3">
-          {links.map((link) => (
-            <div
-              key={link.id}
-              className={`bg-zinc-900/50 backdrop-blur-xl border border-zinc-800/50 rounded-2xl p-4 card-interactive ${
-                !link.enabled ? 'opacity-50' : ''
-              }`}
-              data-testid={`link-item-${link.id}`}
-            >
-              <div className="flex items-center gap-4">
-                {/* Drag Handle */}
-                <button className="p-1 text-zinc-500 hover:text-zinc-300 cursor-grab">
-                  <DotsSixVertical size={20} />
-                </button>
-
-                {/* Icon */}
-                <div className="w-10 h-10 rounded-lg bg-zinc-800/50 flex items-center justify-center flex-shrink-0">
-                  <Globe size={20} className="text-violet-400" />
-                </div>
-
-                {/* Content */}
-                <div className="flex-1 min-w-0">
-                  <p className="font-medium text-zinc-100 truncate">{link.title}</p>
-                  <p className="text-sm text-zinc-500 truncate">{link.url}</p>
-                </div>
-
-                {/* Clicks */}
-                <div className="hidden sm:flex items-center gap-1 text-zinc-500 text-sm">
-                  <Eye size={16} />
-                  <span>{link.clicks || 0}</span>
-                </div>
-
-                {/* Toggle */}
-                <Switch
-                  checked={link.enabled}
-                  onCheckedChange={() => handleToggle(link)}
-                  data-testid={`toggle-link-${link.id}`}
+        <DndContext
+          sensors={sensors}
+          collisionDetection={closestCenter}
+          onDragEnd={handleDragEnd}
+        >
+          <SortableContext items={links.map(l => l.id)} strategy={verticalListSortingStrategy}>
+            <div className="space-y-3">
+              {links.map((link) => (
+                <SortableLinkItem
+                  key={link.id}
+                  link={link}
+                  onEdit={handleOpenModal}
+                  onDelete={handleDelete}
+                  onToggle={handleToggle}
                 />
-
-                {/* Actions */}
-                <div className="flex gap-1">
-                  <button
-                    onClick={() => handleOpenModal(link)}
-                    className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 transition-colors"
-                    data-testid={`edit-link-${link.id}`}
-                  >
-                    <PencilSimple size={18} />
-                  </button>
-                  <button
-                    onClick={() => handleDelete(link.id)}
-                    className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-400 hover:text-rose-400 transition-colors"
-                    data-testid={`delete-link-${link.id}`}
-                  >
-                    <Trash size={18} />
-                  </button>
-                </div>
-              </div>
+              ))}
             </div>
-          ))}
-        </div>
+          </SortableContext>
+        </DndContext>
       )}
 
       {/* Add/Edit Modal */}

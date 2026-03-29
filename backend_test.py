@@ -253,6 +253,87 @@ class BioLinkAPITester:
             }
         )
 
+    def test_links_reorder(self):
+        """Test link reordering endpoint"""
+        # First create a couple of links to reorder
+        link1_success, link1_response = self.run_test(
+            "Create Link 1 for Reorder",
+            "POST",
+            "api/links",
+            200,
+            data={
+                "title": "First Link",
+                "url": "https://first.com",
+                "icon": "link",
+                "enabled": True,
+                "order": 0
+            }
+        )
+        
+        link2_success, link2_response = self.run_test(
+            "Create Link 2 for Reorder",
+            "POST", 
+            "api/links",
+            200,
+            data={
+                "title": "Second Link",
+                "url": "https://second.com",
+                "icon": "link",
+                "enabled": True,
+                "order": 1
+            }
+        )
+        
+        if not (link1_success and link2_success):
+            print("❌ Failed to create links for reorder test")
+            return False
+            
+        link1_id = link1_response.get('id')
+        link2_id = link2_response.get('id')
+        
+        # Test reordering - swap the order
+        success, response = self.run_test(
+            "Reorder Links",
+            "POST",
+            "api/links/reorder",
+            200,
+            data={"link_ids": [link2_id, link1_id]}  # Reverse order
+        )
+        
+        # Clean up - delete the test links
+        if link1_id:
+            self.run_test("Delete Link 1", "DELETE", f"api/links/{link1_id}", 200)
+        if link2_id:
+            self.run_test("Delete Link 2", "DELETE", f"api/links/{link2_id}", 200)
+            
+        return success
+
+    def test_avatar_upload_endpoint(self):
+        """Test avatar upload endpoint structure (without actual file)"""
+        # Test the endpoint exists and returns proper error for missing file
+        success, response = self.run_test(
+            "Avatar Upload Endpoint Check",
+            "POST",
+            "api/upload/avatar",
+            422,  # Expect 422 for missing file
+            data={}
+        )
+        # 422 is expected since we're not sending a file
+        return success
+
+    def test_google_oauth_endpoint(self):
+        """Test Google OAuth session endpoint structure"""
+        # Test the endpoint exists and returns proper error for missing session_id
+        success, response = self.run_test(
+            "Google OAuth Endpoint Check",
+            "POST",
+            "api/auth/google/session",
+            400,  # Expect 400 for missing session_id
+            data={}
+        )
+        # 400 is expected since we're not sending session_id
+        return success
+
     def test_logout(self):
         """Test user logout"""
         return self.run_test("Logout", "POST", "api/auth/logout", 200)
@@ -272,6 +353,7 @@ def main():
         tester.test_get_links,
         tester.test_create_link,
         tester.test_update_link,
+        tester.test_links_reorder,  # New test for link reordering
         tester.test_get_socials,
         tester.test_create_social,
         tester.test_get_pages,
@@ -281,6 +363,8 @@ def main():
         tester.test_get_inventory,
         tester.test_get_analytics,
         tester.test_update_profile,
+        tester.test_avatar_upload_endpoint,  # New test for avatar upload
+        tester.test_google_oauth_endpoint,   # New test for Google OAuth
         tester.test_delete_link,
         tester.test_delete_social,
         tester.test_delete_page,

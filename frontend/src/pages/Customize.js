@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
-import { Camera, User, PaintBrush } from '@phosphor-icons/react';
+import { Camera, User, PaintBrush, UploadSimple, Spinner } from '@phosphor-icons/react';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
@@ -24,6 +24,7 @@ const themeColors = [
 
 export default function Customize() {
   const { user, updateUser } = useAuth();
+  const fileInputRef = useRef(null);
   const [formData, setFormData] = useState({
     name: user?.name || '',
     bio: user?.bio || '',
@@ -31,6 +32,46 @@ export default function Customize() {
   });
   const [selectedTheme, setSelectedTheme] = useState('violet');
   const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
+
+  const handleFileUpload = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    // Validate file type
+    const validTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+    if (!validTypes.includes(file.type)) {
+      toast.error('Invalid file type. Please upload JPG, PNG, GIF, or WebP');
+      return;
+    }
+
+    // Validate file size (5MB max)
+    if (file.size > 5 * 1024 * 1024) {
+      toast.error('File too large. Maximum size is 5MB');
+      return;
+    }
+
+    setUploading(true);
+    const formDataUpload = new FormData();
+    formDataUpload.append('file', file);
+
+    try {
+      const { data } = await axios.post(`${API}/api/upload/avatar`, formDataUpload, {
+        withCredentials: true,
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+      
+      const avatarUrl = `${API}${data.url}`;
+      setFormData(prev => ({ ...prev, avatar: avatarUrl }));
+      updateUser({ avatar: avatarUrl });
+      toast.success('Avatar uploaded successfully');
+    } catch (error) {
+      console.error('Upload error:', error);
+      toast.error(error.response?.data?.detail || 'Failed to upload avatar');
+    } finally {
+      setUploading(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -45,6 +86,17 @@ export default function Customize() {
     }
   };
 
+  // Get avatar display URL
+  const getAvatarUrl = () => {
+    if (!formData.avatar) return null;
+    // If it's already a full URL or data URL, use as-is
+    if (formData.avatar.startsWith('http') || formData.avatar.startsWith('data:')) {
+      return formData.avatar;
+    }
+    // If it's a relative path, prepend API URL
+    return `${API}${formData.avatar}`;
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -56,7 +108,7 @@ export default function Customize() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Profile Settings */}
         <div className="lg:col-span-2 space-y-6">
-          {/* Avatar */}
+          {/* Avatar Upload */}
           <div className="bg-zinc-900/50 backdrop-blur-xl border border-zinc-800/50 rounded-2xl p-6">
             <h2 className="text-lg font-outfit font-semibold text-zinc-100 mb-4 flex items-center gap-2">
               <User size={20} className="text-violet-400" />
@@ -66,25 +118,59 @@ export default function Customize() {
             <div className="flex items-center gap-6">
               <div className="relative group">
                 <Avatar className="w-24 h-24 ring-4 ring-zinc-800">
-                  <AvatarImage src={formData.avatar} />
+                  <AvatarImage src={getAvatarUrl()} />
                   <AvatarFallback className="bg-violet-600 text-white text-2xl font-outfit">
                     {user?.name?.charAt(0)?.toUpperCase() || 'U'}
                   </AvatarFallback>
                 </Avatar>
-                <div className="absolute inset-0 bg-black/50 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer">
-                  <Camera size={24} className="text-white" />
-                </div>
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={uploading}
+                  className="absolute inset-0 bg-black/50 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer disabled:cursor-not-allowed"
+                >
+                  {uploading ? (
+                    <Spinner size={24} className="text-white animate-spin" />
+                  ) : (
+                    <Camera size={24} className="text-white" />
+                  )}
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/gif,image/webp"
+                  onChange={handleFileUpload}
+                  className="hidden"
+                  data-testid="avatar-file-input"
+                />
               </div>
               <div className="flex-1 space-y-3">
-                <Input
-                  value={formData.avatar}
-                  onChange={(e) => setFormData({ ...formData, avatar: e.target.value })}
-                  placeholder="https://example.com/avatar.jpg"
-                  className="input-default"
-                  data-testid="avatar-url-input"
-                />
-                <p className="text-xs text-zinc-500">Enter an image URL or upload an image</p>
+                <Button
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={uploading}
+                  className="btn-secondary flex items-center gap-2"
+                  data-testid="upload-avatar-btn"
+                >
+                  {uploading ? (
+                    <Spinner size={18} className="animate-spin" />
+                  ) : (
+                    <UploadSimple size={18} />
+                  )}
+                  {uploading ? 'Uploading...' : 'Upload Image'}
+                </Button>
+                <p className="text-xs text-zinc-500">JPG, PNG, GIF or WebP. Max 5MB.</p>
               </div>
+            </div>
+
+            {/* URL Input as fallback */}
+            <div className="mt-4 space-y-2">
+              <Label className="text-zinc-400 text-sm">Or enter image URL</Label>
+              <Input
+                value={formData.avatar}
+                onChange={(e) => setFormData({ ...formData, avatar: e.target.value })}
+                placeholder="https://example.com/avatar.jpg"
+                className="input-default"
+                data-testid="avatar-url-input"
+              />
             </div>
           </div>
 
@@ -169,7 +255,7 @@ export default function Customize() {
             <div className="bg-zinc-950 rounded-xl p-6 border border-zinc-800">
               <div className="flex flex-col items-center text-center">
                 <Avatar className="w-20 h-20 mb-3">
-                  <AvatarImage src={formData.avatar} />
+                  <AvatarImage src={getAvatarUrl()} />
                   <AvatarFallback className="bg-violet-600 text-white text-xl font-outfit">
                     {formData.name?.charAt(0)?.toUpperCase() || 'U'}
                   </AvatarFallback>

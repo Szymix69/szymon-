@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { Eye, EyeSlash, Cube } from '@phosphor-icons/react';
+import { Eye, EyeSlash, Cube, GoogleLogo } from '@phosphor-icons/react';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
@@ -30,6 +30,12 @@ export default function Login() {
     setLoading(false);
   };
 
+  const handleGoogleLogin = () => {
+    // REMINDER: DO NOT HARDCODE THE URL, OR ADD ANY FALLBACKS OR REDIRECT URLS, THIS BREAKS THE AUTH
+    const redirectUrl = window.location.origin + '/dashboard';
+    window.location.href = `https://auth.emergentagent.com/?redirect=${encodeURIComponent(redirectUrl)}`;
+  };
+
   return (
     <div className="min-h-screen bg-zinc-950 flex items-center justify-center p-4">
       <div className="w-full max-w-md">
@@ -53,6 +59,27 @@ export default function Login() {
               <p className="text-rose-400 text-sm">{error}</p>
             </div>
           )}
+
+          {/* Google OAuth Button */}
+          <Button
+            type="button"
+            onClick={handleGoogleLogin}
+            className="w-full mb-4 bg-white hover:bg-gray-100 text-gray-900 font-medium flex items-center justify-center gap-3 py-2.5"
+            data-testid="google-login-btn"
+          >
+            <GoogleLogo size={20} weight="bold" />
+            Continue with Google
+          </Button>
+
+          {/* Divider */}
+          <div className="relative my-6">
+            <div className="absolute inset-0 flex items-center">
+              <div className="w-full border-t border-zinc-700"></div>
+            </div>
+            <div className="relative flex justify-center text-sm">
+              <span className="px-2 bg-zinc-900 text-zinc-500">or continue with email</span>
+            </div>
+          </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-2">

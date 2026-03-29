@@ -1,7 +1,8 @@
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, UploadFile, File, Header, Query
+from fastapi.responses import StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import ObjectId
@@ -9,7 +10,8 @@ import os
 import logging
 import bcrypt
 import jwt
-import secrets
+import requests
+import io
 from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr
 from typing import List, Optional
@@ -28,6 +30,57 @@ JWT_ALGORITHM = "HS256"
 
 def get_jwt_secret() -> str:
     return os.environ["JWT_SECRET"]
+
+# ============ Object Storage Integration ============
+STORAGE_URL = "https://integrations.emergentagent.com/objstore/api/v1/storage"
+EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY")
+APP_NAME = "biolink-dashboard"
+storage_key = None
+
+def init_storage():
+    """Initialize storage - call once at startup"""
+    global storage_key
+    if storage_key:
+        return storage_key
+    try:
+        resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_KEY}, timeout=30)
+        resp.raise_for_status()
+        storage_key = resp.json()["storage_key"]
+        return storage_key
+    except Exception as e:
+        logging.error(f"Storage init failed: {e}")
+        return None
+
+def put_object(path: str, data: bytes, content_type: str) -> dict:
+    """Upload file to storage"""
+    key = init_storage()
+    if not key:
+        raise HTTPException(status_code=500, detail="Storage not initialized")
+    resp = requests.put(
+        f"{STORAGE_URL}/objects/{path}",
+        headers={"X-Storage-Key": key, "Content-Type": content_type},
+        data=data, timeout=120
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+def get_object(path: str) -> tuple:
+    """Download file from storage"""
+    key = init_storage()
+    if not key:
+        raise HTTPException(status_code=500, detail="Storage not initialized")
+    resp = requests.get(
+        f"{STORAGE_URL}/objects/{path}",
+        headers={"X-Storage-Key": key}, timeout=60
+    )
+    resp.raise_for_status()
+    return resp.content, resp.headers.get("Content-Type", "application/octet-stream")
+
+# MIME types
+MIME_TYPES = {
+    "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+    "gif": "image/gif", "webp": "image/webp", "pdf": "application/pdf",
+}
 
 # Password hashing
 def hash_password(password: str) -> str:
@@ -74,21 +127,6 @@ class UserLogin(BaseModel):
     email: EmailStr
     password: str
 
-class UserResponse(BaseModel):
-    id: str
-    email: str
-    name: str
-    username: str
-    role: str
-    avatar: Optional[str] = None
-    bio: Optional[str] = None
-    uid: int
-    total_views: int = 0
-    total_clicks: int = 0
-    discord_connected: bool = False
-    coins: int = 0
-    created_at: str
-
 class ProfileUpdate(BaseModel):
     name: Optional[str] = None
     bio: Optional[str] = None
@@ -108,6 +146,9 @@ class LinkUpdate(BaseModel):
     enabled: Optional[bool] = None
     order: Optional[int] = None
 
+class LinkReorder(BaseModel):
+    link_ids: List[str]
+
 class SocialCreate(BaseModel):
     platform: str
     username: str
@@ -120,30 +161,26 @@ class PageCreate(BaseModel):
     content: str
     enabled: bool = True
 
-class TemplateResponse(BaseModel):
-    id: str
-    name: str
-    preview_image: str
-    colors: dict
-    is_premium: bool
-
-class BadgeResponse(BaseModel):
-    id: str
-    name: str
-    icon: str
-    description: str
-    unlocked: bool
-
-class InventoryItem(BaseModel):
-    id: str
-    name: str
-    type: str
-    icon: str
-    description: str
-    equipped: bool
-
 # Auth helper
 async def get_current_user(request: Request) -> dict:
+    # Check for session_token (Google OAuth) first
+    session_token = request.cookies.get("session_token")
+    if session_token:
+        session = await db.user_sessions.find_one({"session_token": session_token})
+        if session:
+            expires_at = session.get("expires_at")
+            if isinstance(expires_at, str):
+                expires_at = datetime.fromisoformat(expires_at)
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at > datetime.now(timezone.utc):
+                user = await db.users.find_one({"_id": ObjectId(session["user_id"])})
+                if user:
+                    user["_id"] = str(user["_id"])
+                    user.pop("password_hash", None)
+                    return user
+    
+    # Fall back to JWT access_token
     token = request.cookies.get("access_token")
     if not token:
         auth_header = request.headers.get("Authorization", "")
@@ -168,7 +205,7 @@ async def get_current_user(request: Request) -> dict:
 
 def serialize_user(user: dict) -> dict:
     return {
-        "id": str(user["_id"]),
+        "id": str(user["_id"]) if "_id" in user else user.get("id", ""),
         "email": user["email"],
         "name": user["name"],
         "username": user["username"],
@@ -179,11 +216,112 @@ def serialize_user(user: dict) -> dict:
         "total_views": user.get("total_views", 0),
         "total_clicks": user.get("total_clicks", 0),
         "discord_connected": user.get("discord_connected", False),
+        "google_connected": user.get("google_connected", False),
         "coins": user.get("coins", 0),
         "created_at": user.get("created_at", datetime.now(timezone.utc)).isoformat() if isinstance(user.get("created_at"), datetime) else str(user.get("created_at", ""))
     }
 
-# Auth routes
+# ============ Google OAuth Routes ============
+@auth_router.post("/google/session")
+async def google_oauth_session(request: Request, response: Response):
+    """Exchange session_id for user session"""
+    body = await request.json()
+    session_id = body.get("session_id")
+    
+    if not session_id:
+        raise HTTPException(status_code=400, detail="session_id required")
+    
+    # Call Emergent Auth to get user data
+    try:
+        auth_resp = requests.get(
+            "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data",
+            headers={"X-Session-ID": session_id},
+            timeout=30
+        )
+        auth_resp.raise_for_status()
+        oauth_data = auth_resp.json()
+    except Exception as e:
+        logging.error(f"Google OAuth failed: {e}")
+        raise HTTPException(status_code=401, detail="OAuth authentication failed")
+    
+    email = oauth_data["email"].lower()
+    name = oauth_data.get("name", email.split("@")[0])
+    picture = oauth_data.get("picture")
+    session_token = oauth_data["session_token"]
+    
+    # Find or create user
+    existing = await db.users.find_one({"email": email})
+    
+    if existing:
+        # Update user with Google info
+        await db.users.update_one(
+            {"email": email},
+            {"$set": {
+                "google_connected": True,
+                "avatar": picture or existing.get("avatar"),
+                "name": name or existing.get("name")
+            }}
+        )
+        user_id = str(existing["_id"])
+    else:
+        # Create new user
+        counter = await db.counters.find_one_and_update(
+            {"_id": "user_uid"},
+            {"$inc": {"seq": 1}},
+            upsert=True,
+            return_document=True
+        )
+        uid = counter["seq"] if counter else 1
+        
+        username = email.split("@")[0].lower().replace(".", "")
+        # Ensure unique username
+        base_username = username
+        counter_num = 1
+        while await db.users.find_one({"username": username}):
+            username = f"{base_username}{counter_num}"
+            counter_num += 1
+        
+        user_doc = {
+            "email": email,
+            "password_hash": "",  # No password for OAuth users
+            "name": name,
+            "username": username,
+            "role": "user",
+            "uid": uid,
+            "total_views": 0,
+            "total_clicks": 0,
+            "discord_connected": False,
+            "google_connected": True,
+            "coins": 100,
+            "avatar": picture,
+            "created_at": datetime.now(timezone.utc)
+        }
+        result = await db.users.insert_one(user_doc)
+        user_id = str(result.inserted_id)
+    
+    # Store session
+    await db.user_sessions.insert_one({
+        "user_id": user_id,
+        "session_token": session_token,
+        "expires_at": datetime.now(timezone.utc) + timedelta(days=7),
+        "created_at": datetime.now(timezone.utc)
+    })
+    
+    # Set cookie
+    response.set_cookie(
+        key="session_token",
+        value=session_token,
+        httponly=True,
+        secure=True,
+        samesite="none",
+        max_age=604800,
+        path="/"
+    )
+    
+    user = await db.users.find_one({"_id": ObjectId(user_id)})
+    return serialize_user(user)
+
+# Standard Auth routes
 @auth_router.post("/register")
 async def register(data: UserRegister, response: Response):
     email = data.email.lower()
@@ -195,7 +333,6 @@ async def register(data: UserRegister, response: Response):
     if existing_username:
         raise HTTPException(status_code=400, detail="Username already taken")
     
-    # Get next UID
     counter = await db.counters.find_one_and_update(
         {"_id": "user_uid"},
         {"$inc": {"seq": 1}},
@@ -215,6 +352,7 @@ async def register(data: UserRegister, response: Response):
         "total_views": 0,
         "total_clicks": 0,
         "discord_connected": False,
+        "google_connected": False,
         "coins": 100,
         "created_at": datetime.now(timezone.utc)
     }
@@ -235,7 +373,6 @@ async def login(data: UserLogin, request: Request, response: Response):
     ip = request.client.host if request.client else "unknown"
     identifier = f"{ip}:{email}"
     
-    # Check brute force
     attempt = await db.login_attempts.find_one({"identifier": identifier})
     if attempt and attempt.get("count", 0) >= 5:
         lockout_until = attempt.get("lockout_until")
@@ -253,6 +390,10 @@ async def login(data: UserLogin, request: Request, response: Response):
         )
         raise HTTPException(status_code=401, detail="Invalid credentials")
     
+    # Check if user has password (OAuth users may not)
+    if not user.get("password_hash"):
+        raise HTTPException(status_code=401, detail="Please sign in with Google")
+    
     if not verify_password(data.password, user["password_hash"]):
         await db.login_attempts.update_one(
             {"identifier": identifier},
@@ -261,7 +402,6 @@ async def login(data: UserLogin, request: Request, response: Response):
         )
         raise HTTPException(status_code=401, detail="Invalid credentials")
     
-    # Clear failed attempts
     await db.login_attempts.delete_one({"identifier": identifier})
     
     access_token = create_access_token(str(user["_id"]), email)
@@ -273,9 +413,15 @@ async def login(data: UserLogin, request: Request, response: Response):
     return serialize_user(user)
 
 @auth_router.post("/logout")
-async def logout(response: Response):
+async def logout(request: Request, response: Response):
+    # Delete session if exists
+    session_token = request.cookies.get("session_token")
+    if session_token:
+        await db.user_sessions.delete_one({"session_token": session_token})
+    
     response.delete_cookie("access_token", path="/")
     response.delete_cookie("refresh_token", path="/")
+    response.delete_cookie("session_token", path="/")
     return {"message": "Logged out"}
 
 @auth_router.get("/me")
@@ -284,7 +430,7 @@ async def get_me(request: Request):
     return serialize_user(user)
 
 @auth_router.post("/refresh")
-async def refresh_token(request: Request, response: Response):
+async def refresh_token_endpoint(request: Request, response: Response):
     token = request.cookies.get("refresh_token")
     if not token:
         raise HTTPException(status_code=401, detail="No refresh token")
@@ -305,6 +451,125 @@ async def refresh_token(request: Request, response: Response):
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid token")
 
+# ============ File Upload Routes ============
+@api_router.post("/upload/avatar")
+async def upload_avatar(request: Request, file: UploadFile = File(...)):
+    user = await get_current_user(request)
+    
+    # Validate file type
+    ext = file.filename.split(".")[-1].lower() if "." in file.filename else "bin"
+    if ext not in ["jpg", "jpeg", "png", "gif", "webp"]:
+        raise HTTPException(status_code=400, detail="Invalid file type. Allowed: jpg, jpeg, png, gif, webp")
+    
+    # Read file
+    data = await file.read()
+    if len(data) > 5 * 1024 * 1024:  # 5MB limit
+        raise HTTPException(status_code=400, detail="File too large. Max 5MB")
+    
+    # Upload to storage
+    path = f"{APP_NAME}/avatars/{user['_id']}/{uuid.uuid4()}.{ext}"
+    content_type = MIME_TYPES.get(ext, "application/octet-stream")
+    
+    try:
+        result = put_object(path, data, content_type)
+    except Exception as e:
+        logging.error(f"Upload failed: {e}")
+        raise HTTPException(status_code=500, detail="Upload failed")
+    
+    # Store in DB
+    file_doc = {
+        "user_id": user["_id"],
+        "storage_path": result["path"],
+        "original_filename": file.filename,
+        "content_type": content_type,
+        "size": result["size"],
+        "type": "avatar",
+        "is_deleted": False,
+        "created_at": datetime.now(timezone.utc)
+    }
+    await db.files.insert_one(file_doc)
+    
+    # Update user avatar
+    avatar_url = f"/api/files/{result['path']}"
+    await db.users.update_one({"_id": ObjectId(user["_id"])}, {"$set": {"avatar": avatar_url}})
+    
+    return {"url": avatar_url, "path": result["path"]}
+
+@api_router.post("/upload/image")
+async def upload_image(request: Request, file: UploadFile = File(...)):
+    user = await get_current_user(request)
+    
+    ext = file.filename.split(".")[-1].lower() if "." in file.filename else "bin"
+    if ext not in ["jpg", "jpeg", "png", "gif", "webp"]:
+        raise HTTPException(status_code=400, detail="Invalid file type")
+    
+    data = await file.read()
+    if len(data) > 10 * 1024 * 1024:  # 10MB limit
+        raise HTTPException(status_code=400, detail="File too large. Max 10MB")
+    
+    path = f"{APP_NAME}/images/{user['_id']}/{uuid.uuid4()}.{ext}"
+    content_type = MIME_TYPES.get(ext, "application/octet-stream")
+    
+    try:
+        result = put_object(path, data, content_type)
+    except Exception as e:
+        logging.error(f"Upload failed: {e}")
+        raise HTTPException(status_code=500, detail="Upload failed")
+    
+    file_doc = {
+        "user_id": user["_id"],
+        "storage_path": result["path"],
+        "original_filename": file.filename,
+        "content_type": content_type,
+        "size": result["size"],
+        "type": "image",
+        "is_deleted": False,
+        "created_at": datetime.now(timezone.utc)
+    }
+    await db.files.insert_one(file_doc)
+    
+    return {"url": f"/api/files/{result['path']}", "path": result["path"]}
+
+@api_router.get("/files/{path:path}")
+async def get_file(path: str, request: Request):
+    # Find file record
+    record = await db.files.find_one({"storage_path": path, "is_deleted": False})
+    if not record:
+        raise HTTPException(status_code=404, detail="File not found")
+    
+    try:
+        data, content_type = get_object(path)
+        return Response(content=data, media_type=record.get("content_type", content_type))
+    except Exception as e:
+        logging.error(f"File download failed: {e}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve file")
+
+@api_router.get("/gallery")
+async def get_gallery(request: Request):
+    user = await get_current_user(request)
+    files = await db.files.find({
+        "user_id": user["_id"],
+        "type": "image",
+        "is_deleted": False
+    }).sort("created_at", -1).to_list(100)
+    
+    return [{
+        "id": str(f["_id"]),
+        "url": f"/api/files/{f['storage_path']}",
+        "name": f["original_filename"],
+        "size": f["size"],
+        "created_at": f["created_at"].isoformat() if isinstance(f["created_at"], datetime) else f["created_at"]
+    } for f in files]
+
+@api_router.delete("/gallery/{file_id}")
+async def delete_gallery_image(file_id: str, request: Request):
+    user = await get_current_user(request)
+    await db.files.update_one(
+        {"_id": ObjectId(file_id), "user_id": user["_id"]},
+        {"$set": {"is_deleted": True}}
+    )
+    return {"message": "Image deleted"}
+
 # Profile routes
 @api_router.put("/profile")
 async def update_profile(data: ProfileUpdate, request: Request):
@@ -321,10 +586,8 @@ async def get_public_profile(username: str):
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     
-    # Increment views
     await db.users.update_one({"_id": user["_id"]}, {"$inc": {"total_views": 1}})
     
-    # Get user's links
     links = await db.links.find({"user_id": str(user["_id"]), "enabled": True}, {"_id": 0}).sort("order", 1).to_list(100)
     socials = await db.socials.find({"user_id": str(user["_id"]), "enabled": True}, {"_id": 0}).to_list(100)
     
@@ -337,7 +600,7 @@ async def get_public_profile(username: str):
         "socials": socials
     }
 
-# Links routes
+# Links routes with reordering
 @api_router.get("/links")
 async def get_links(request: Request):
     user = await get_current_user(request)
@@ -347,13 +610,17 @@ async def get_links(request: Request):
 @api_router.post("/links")
 async def create_link(data: LinkCreate, request: Request):
     user = await get_current_user(request)
+    # Get max order
+    max_link = await db.links.find_one({"user_id": user["_id"]}, sort=[("order", -1)])
+    next_order = (max_link["order"] + 1) if max_link else 0
+    
     link_doc = {
         "user_id": user["_id"],
         "title": data.title,
         "url": data.url,
         "icon": data.icon,
         "enabled": data.enabled,
-        "order": data.order,
+        "order": next_order,
         "clicks": 0,
         "created_at": datetime.now(timezone.utc)
     }
@@ -377,6 +644,19 @@ async def delete_link(link_id: str, request: Request):
     user = await get_current_user(request)
     await db.links.delete_one({"_id": ObjectId(link_id), "user_id": user["_id"]})
     return {"message": "Link deleted"}
+
+@api_router.post("/links/reorder")
+async def reorder_links(data: LinkReorder, request: Request):
+    """Reorder links based on new order"""
+    user = await get_current_user(request)
+    
+    for index, link_id in enumerate(data.link_ids):
+        await db.links.update_one(
+            {"_id": ObjectId(link_id), "user_id": user["_id"]},
+            {"$set": {"order": index}}
+        )
+    
+    return {"message": "Links reordered"}
 
 @api_router.post("/links/{link_id}/click")
 async def track_link_click(link_id: str):
@@ -492,7 +772,6 @@ async def get_inventory(request: Request):
     user = await get_current_user(request)
     items = await db.inventory.find({"user_id": user["_id"]}).to_list(100)
     if not items:
-        # Default items for new users
         default_items = [
             {"id": "1", "name": "Default Avatar Frame", "type": "frame", "icon": "frame", "description": "A simple avatar frame", "equipped": True},
             {"id": "2", "name": "Starter Badge", "type": "badge", "icon": "badge", "description": "Your first badge", "equipped": False},
@@ -505,7 +784,6 @@ async def get_inventory(request: Request):
 async def get_analytics(request: Request):
     user = await get_current_user(request)
     
-    # Get view history (last 30 days)
     thirty_days_ago = datetime.now(timezone.utc) - timedelta(days=30)
     views = await db.analytics.find({
         "user_id": user["_id"],
@@ -513,19 +791,16 @@ async def get_analytics(request: Request):
         "created_at": {"$gte": thirty_days_ago}
     }).to_list(1000)
     
-    # Aggregate by date
     view_counts = {}
     for v in views:
         date_str = v["created_at"].strftime("%Y-%m-%d") if isinstance(v["created_at"], datetime) else v["created_at"][:10]
         view_counts[date_str] = view_counts.get(date_str, 0) + 1
     
-    # Generate chart data for last 30 days
     chart_data = []
     for i in range(30):
         date = (datetime.now(timezone.utc) - timedelta(days=29-i)).strftime("%Y-%m-%d")
         chart_data.append({"date": date, "views": view_counts.get(date, 0)})
     
-    # Get link click stats
     links = await db.links.find({"user_id": user["_id"]}).to_list(100)
     link_stats = [{"title": l["title"], "clicks": l.get("clicks", 0)} for l in links]
     
@@ -577,13 +852,21 @@ logger = logging.getLogger(__name__)
 # Startup events
 @app.on_event("startup")
 async def startup_db_client():
+    # Initialize storage
+    try:
+        init_storage()
+        logger.info("Storage initialized")
+    except Exception as e:
+        logger.error(f"Storage init failed: {e}")
+    
     # Create indexes
     await db.users.create_index("email", unique=True)
     await db.users.create_index("username", unique=True)
     await db.login_attempts.create_index("identifier")
     await db.links.create_index([("user_id", 1), ("order", 1)])
+    await db.user_sessions.create_index("session_token")
+    await db.files.create_index([("user_id", 1), ("type", 1)])
     
-    # Initialize UID counter if not exists
     counter = await db.counters.find_one({"_id": "user_uid"})
     if not counter:
         await db.counters.insert_one({"_id": "user_uid", "seq": 1000})
@@ -610,6 +893,7 @@ async def startup_db_client():
             "total_views": 156,
             "total_clicks": 42,
             "discord_connected": True,
+            "google_connected": False,
             "coins": 1000,
             "bio": "Dashboard Administrator",
             "created_at": datetime.now(timezone.utc)
@@ -622,7 +906,6 @@ async def startup_db_client():
         )
         logger.info("Admin password updated")
     
-    # Write test credentials
     Path("/app/memory").mkdir(exist_ok=True)
     with open("/app/memory/test_credentials.md", "w") as f:
         f.write(f"# Test Credentials\n\n")
@@ -636,6 +919,11 @@ async def startup_db_client():
         f.write(f"- POST /api/auth/logout\n")
         f.write(f"- GET /api/auth/me\n")
         f.write(f"- POST /api/auth/refresh\n")
+        f.write(f"- POST /api/auth/google/session (Google OAuth)\n\n")
+        f.write(f"## File Upload\n")
+        f.write(f"- POST /api/upload/avatar\n")
+        f.write(f"- POST /api/upload/image\n")
+        f.write(f"- GET /api/files/{{path}}\n")
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
