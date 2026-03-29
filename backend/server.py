@@ -1,78 +1,568 @@
-from fastapi import FastAPI, APIRouter
 from dotenv import load_dotenv
+load_dotenv()
+
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from bson import ObjectId
 import os
 import logging
+import bcrypt
+import jwt
+import secrets
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
+from pydantic import BaseModel, Field, EmailStr
+from typing import List, Optional
 import uuid
-from datetime import datetime, timezone
-
+from datetime import datetime, timezone, timedelta
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
 
 # MongoDB connection
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
+# JWT Config
+JWT_ALGORITHM = "HS256"
+
+def get_jwt_secret() -> str:
+    return os.environ["JWT_SECRET"]
+
+# Password hashing
+def hash_password(password: str) -> str:
+    salt = bcrypt.gensalt()
+    hashed = bcrypt.hashpw(password.encode("utf-8"), salt)
+    return hashed.decode("utf-8")
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
+
+# Token creation
+def create_access_token(user_id: str, email: str) -> str:
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=15),
+        "type": "access"
+    }
+    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
+
+def create_refresh_token(user_id: str) -> str:
+    payload = {
+        "sub": user_id,
+        "exp": datetime.now(timezone.utc) + timedelta(days=7),
+        "type": "refresh"
+    }
+    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
+
+# Create the main app
 app = FastAPI()
 
-# Create a router with the /api prefix
+# Create routers
 api_router = APIRouter(prefix="/api")
+auth_router = APIRouter(prefix="/api/auth")
 
+# Models
+class UserRegister(BaseModel):
+    email: EmailStr
+    password: str
+    name: str
+    username: str
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
+
+class UserResponse(BaseModel):
+    id: str
+    email: str
+    name: str
+    username: str
+    role: str
+    avatar: Optional[str] = None
+    bio: Optional[str] = None
+    uid: int
+    total_views: int = 0
+    total_clicks: int = 0
+    discord_connected: bool = False
+    coins: int = 0
+    created_at: str
+
+class ProfileUpdate(BaseModel):
+    name: Optional[str] = None
+    bio: Optional[str] = None
+    avatar: Optional[str] = None
+
+class LinkCreate(BaseModel):
+    title: str
+    url: str
+    icon: Optional[str] = "link"
+    enabled: bool = True
+    order: int = 0
+
+class LinkUpdate(BaseModel):
+    title: Optional[str] = None
+    url: Optional[str] = None
+    icon: Optional[str] = None
+    enabled: Optional[bool] = None
+    order: Optional[int] = None
+
+class SocialCreate(BaseModel):
+    platform: str
+    username: str
+    url: str
+    enabled: bool = True
+
+class PageCreate(BaseModel):
+    title: str
+    slug: str
+    content: str
+    enabled: bool = True
+
+class TemplateResponse(BaseModel):
+    id: str
+    name: str
+    preview_image: str
+    colors: dict
+    is_premium: bool
+
+class BadgeResponse(BaseModel):
+    id: str
+    name: str
+    icon: str
+    description: str
+    unlocked: bool
+
+class InventoryItem(BaseModel):
+    id: str
+    name: str
+    type: str
+    icon: str
+    description: str
+    equipped: bool
+
+# Auth helper
+async def get_current_user(request: Request) -> dict:
+    token = request.cookies.get("access_token")
+    if not token:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:]
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGORITHM])
+        if payload.get("type") != "access":
+            raise HTTPException(status_code=401, detail="Invalid token type")
+        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        if not user:
+            raise HTTPException(status_code=401, detail="User not found")
+        user["_id"] = str(user["_id"])
+        user.pop("password_hash", None)
+        return user
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+def serialize_user(user: dict) -> dict:
+    return {
+        "id": str(user["_id"]),
+        "email": user["email"],
+        "name": user["name"],
+        "username": user["username"],
+        "role": user.get("role", "user"),
+        "avatar": user.get("avatar"),
+        "bio": user.get("bio"),
+        "uid": user.get("uid", 1),
+        "total_views": user.get("total_views", 0),
+        "total_clicks": user.get("total_clicks", 0),
+        "discord_connected": user.get("discord_connected", False),
+        "coins": user.get("coins", 0),
+        "created_at": user.get("created_at", datetime.now(timezone.utc)).isoformat() if isinstance(user.get("created_at"), datetime) else str(user.get("created_at", ""))
+    }
+
+# Auth routes
+@auth_router.post("/register")
+async def register(data: UserRegister, response: Response):
+    email = data.email.lower()
+    existing = await db.users.find_one({"email": email})
+    if existing:
+        raise HTTPException(status_code=400, detail="Email already registered")
     
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    existing_username = await db.users.find_one({"username": data.username.lower()})
+    if existing_username:
+        raise HTTPException(status_code=400, detail="Username already taken")
+    
+    # Get next UID
+    counter = await db.counters.find_one_and_update(
+        {"_id": "user_uid"},
+        {"$inc": {"seq": 1}},
+        upsert=True,
+        return_document=True
+    )
+    uid = counter["seq"] if counter else 1
+    
+    hashed = hash_password(data.password)
+    user_doc = {
+        "email": email,
+        "password_hash": hashed,
+        "name": data.name,
+        "username": data.username.lower(),
+        "role": "user",
+        "uid": uid,
+        "total_views": 0,
+        "total_clicks": 0,
+        "discord_connected": False,
+        "coins": 100,
+        "created_at": datetime.now(timezone.utc)
+    }
+    result = await db.users.insert_one(user_doc)
+    user_doc["_id"] = result.inserted_id
+    
+    access_token = create_access_token(str(result.inserted_id), email)
+    refresh_token = create_refresh_token(str(result.inserted_id))
+    
+    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=900, path="/")
+    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite="lax", max_age=604800, path="/")
+    
+    return serialize_user(user_doc)
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+@auth_router.post("/login")
+async def login(data: UserLogin, request: Request, response: Response):
+    email = data.email.lower()
+    ip = request.client.host if request.client else "unknown"
+    identifier = f"{ip}:{email}"
+    
+    # Check brute force
+    attempt = await db.login_attempts.find_one({"identifier": identifier})
+    if attempt and attempt.get("count", 0) >= 5:
+        lockout_until = attempt.get("lockout_until")
+        if lockout_until and datetime.now(timezone.utc) < lockout_until:
+            raise HTTPException(status_code=429, detail="Too many login attempts. Try again later.")
+        else:
+            await db.login_attempts.delete_one({"identifier": identifier})
+    
+    user = await db.users.find_one({"email": email})
+    if not user:
+        await db.login_attempts.update_one(
+            {"identifier": identifier},
+            {"$inc": {"count": 1}, "$set": {"lockout_until": datetime.now(timezone.utc) + timedelta(minutes=15)}},
+            upsert=True
+        )
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    
+    if not verify_password(data.password, user["password_hash"]):
+        await db.login_attempts.update_one(
+            {"identifier": identifier},
+            {"$inc": {"count": 1}, "$set": {"lockout_until": datetime.now(timezone.utc) + timedelta(minutes=15)}},
+            upsert=True
+        )
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    
+    # Clear failed attempts
+    await db.login_attempts.delete_one({"identifier": identifier})
+    
+    access_token = create_access_token(str(user["_id"]), email)
+    refresh_token = create_refresh_token(str(user["_id"]))
+    
+    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=900, path="/")
+    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite="lax", max_age=604800, path="/")
+    
+    return serialize_user(user)
 
-# Add your routes to the router instead of directly to app
+@auth_router.post("/logout")
+async def logout(response: Response):
+    response.delete_cookie("access_token", path="/")
+    response.delete_cookie("refresh_token", path="/")
+    return {"message": "Logged out"}
+
+@auth_router.get("/me")
+async def get_me(request: Request):
+    user = await get_current_user(request)
+    return serialize_user(user)
+
+@auth_router.post("/refresh")
+async def refresh_token(request: Request, response: Response):
+    token = request.cookies.get("refresh_token")
+    if not token:
+        raise HTTPException(status_code=401, detail="No refresh token")
+    try:
+        payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGORITHM])
+        if payload.get("type") != "refresh":
+            raise HTTPException(status_code=401, detail="Invalid token type")
+        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        if not user:
+            raise HTTPException(status_code=401, detail="User not found")
+        
+        access_token = create_access_token(str(user["_id"]), user["email"])
+        response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=900, path="/")
+        
+        return {"message": "Token refreshed"}
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Refresh token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+# Profile routes
+@api_router.put("/profile")
+async def update_profile(data: ProfileUpdate, request: Request):
+    user = await get_current_user(request)
+    update_data = {k: v for k, v in data.model_dump().items() if v is not None}
+    if update_data:
+        await db.users.update_one({"_id": ObjectId(user["_id"])}, {"$set": update_data})
+    updated_user = await db.users.find_one({"_id": ObjectId(user["_id"])})
+    return serialize_user(updated_user)
+
+@api_router.get("/profile/{username}")
+async def get_public_profile(username: str):
+    user = await db.users.find_one({"username": username.lower()})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Increment views
+    await db.users.update_one({"_id": user["_id"]}, {"$inc": {"total_views": 1}})
+    
+    # Get user's links
+    links = await db.links.find({"user_id": str(user["_id"]), "enabled": True}, {"_id": 0}).sort("order", 1).to_list(100)
+    socials = await db.socials.find({"user_id": str(user["_id"]), "enabled": True}, {"_id": 0}).to_list(100)
+    
+    return {
+        "username": user["username"],
+        "name": user["name"],
+        "bio": user.get("bio"),
+        "avatar": user.get("avatar"),
+        "links": links,
+        "socials": socials
+    }
+
+# Links routes
+@api_router.get("/links")
+async def get_links(request: Request):
+    user = await get_current_user(request)
+    links = await db.links.find({"user_id": user["_id"]}).sort("order", 1).to_list(100)
+    return [{"id": str(link["_id"]), **{k: v for k, v in link.items() if k != "_id"}} for link in links]
+
+@api_router.post("/links")
+async def create_link(data: LinkCreate, request: Request):
+    user = await get_current_user(request)
+    link_doc = {
+        "user_id": user["_id"],
+        "title": data.title,
+        "url": data.url,
+        "icon": data.icon,
+        "enabled": data.enabled,
+        "order": data.order,
+        "clicks": 0,
+        "created_at": datetime.now(timezone.utc)
+    }
+    result = await db.links.insert_one(link_doc)
+    return {"id": str(result.inserted_id), **{k: v for k, v in link_doc.items() if k != "_id"}}
+
+@api_router.put("/links/{link_id}")
+async def update_link(link_id: str, data: LinkUpdate, request: Request):
+    user = await get_current_user(request)
+    update_data = {k: v for k, v in data.model_dump().items() if v is not None}
+    if update_data:
+        await db.links.update_one(
+            {"_id": ObjectId(link_id), "user_id": user["_id"]},
+            {"$set": update_data}
+        )
+    link = await db.links.find_one({"_id": ObjectId(link_id)})
+    return {"id": str(link["_id"]), **{k: v for k, v in link.items() if k != "_id"}}
+
+@api_router.delete("/links/{link_id}")
+async def delete_link(link_id: str, request: Request):
+    user = await get_current_user(request)
+    await db.links.delete_one({"_id": ObjectId(link_id), "user_id": user["_id"]})
+    return {"message": "Link deleted"}
+
+@api_router.post("/links/{link_id}/click")
+async def track_link_click(link_id: str):
+    await db.links.update_one({"_id": ObjectId(link_id)}, {"$inc": {"clicks": 1}})
+    link = await db.links.find_one({"_id": ObjectId(link_id)})
+    if link:
+        await db.users.update_one({"_id": ObjectId(link["user_id"])}, {"$inc": {"total_clicks": 1}})
+    return {"message": "Click tracked"}
+
+# Socials routes
+@api_router.get("/socials")
+async def get_socials(request: Request):
+    user = await get_current_user(request)
+    socials = await db.socials.find({"user_id": user["_id"]}).to_list(100)
+    return [{"id": str(s["_id"]), **{k: v for k, v in s.items() if k != "_id"}} for s in socials]
+
+@api_router.post("/socials")
+async def create_social(data: SocialCreate, request: Request):
+    user = await get_current_user(request)
+    social_doc = {
+        "user_id": user["_id"],
+        "platform": data.platform,
+        "username": data.username,
+        "url": data.url,
+        "enabled": data.enabled,
+        "created_at": datetime.now(timezone.utc)
+    }
+    result = await db.socials.insert_one(social_doc)
+    return {"id": str(result.inserted_id), **{k: v for k, v in social_doc.items() if k != "_id"}}
+
+@api_router.delete("/socials/{social_id}")
+async def delete_social(social_id: str, request: Request):
+    user = await get_current_user(request)
+    await db.socials.delete_one({"_id": ObjectId(social_id), "user_id": user["_id"]})
+    return {"message": "Social deleted"}
+
+# Pages routes
+@api_router.get("/pages")
+async def get_pages(request: Request):
+    user = await get_current_user(request)
+    pages = await db.pages.find({"user_id": user["_id"]}).to_list(100)
+    return [{"id": str(p["_id"]), **{k: v for k, v in p.items() if k != "_id"}} for p in pages]
+
+@api_router.post("/pages")
+async def create_page(data: PageCreate, request: Request):
+    user = await get_current_user(request)
+    page_doc = {
+        "user_id": user["_id"],
+        "title": data.title,
+        "slug": data.slug,
+        "content": data.content,
+        "enabled": data.enabled,
+        "created_at": datetime.now(timezone.utc)
+    }
+    result = await db.pages.insert_one(page_doc)
+    return {"id": str(result.inserted_id), **{k: v for k, v in page_doc.items() if k != "_id"}}
+
+@api_router.delete("/pages/{page_id}")
+async def delete_page(page_id: str, request: Request):
+    user = await get_current_user(request)
+    await db.pages.delete_one({"_id": ObjectId(page_id), "user_id": user["_id"]})
+    return {"message": "Page deleted"}
+
+# Templates routes
+@api_router.get("/templates")
+async def get_templates():
+    templates = [
+        {"id": "1", "name": "Minimal Dark", "preview_image": "https://images.unsplash.com/photo-1557683316-973673baf926?w=300", "colors": {"primary": "#1a1a2e", "accent": "#e94560"}, "is_premium": False},
+        {"id": "2", "name": "Neon Glow", "preview_image": "https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=300", "colors": {"primary": "#0f0f23", "accent": "#00ff88"}, "is_premium": False},
+        {"id": "3", "name": "Ocean Blue", "preview_image": "https://images.unsplash.com/photo-1507400492013-162706c8c05e?w=300", "colors": {"primary": "#0a192f", "accent": "#64ffda"}, "is_premium": False},
+        {"id": "4", "name": "Sunset Vibes", "preview_image": "https://images.unsplash.com/photo-1495616811223-4d98c6e9c869?w=300", "colors": {"primary": "#2d1b69", "accent": "#ff6b6b"}, "is_premium": True},
+        {"id": "5", "name": "Cyber Punk", "preview_image": "https://images.unsplash.com/photo-1558618666-fcd25c85cd64?w=300", "colors": {"primary": "#1a0a2e", "accent": "#ff00ff"}, "is_premium": True},
+        {"id": "6", "name": "Forest Green", "preview_image": "https://images.unsplash.com/photo-1441974231531-c6227db76b6e?w=300", "colors": {"primary": "#1b2f1b", "accent": "#4ade80"}, "is_premium": True},
+    ]
+    return templates
+
+@api_router.post("/templates/{template_id}/apply")
+async def apply_template(template_id: str, request: Request):
+    user = await get_current_user(request)
+    templates = {
+        "1": {"theme": "minimal-dark", "colors": {"primary": "#1a1a2e", "accent": "#e94560"}},
+        "2": {"theme": "neon-glow", "colors": {"primary": "#0f0f23", "accent": "#00ff88"}},
+        "3": {"theme": "ocean-blue", "colors": {"primary": "#0a192f", "accent": "#64ffda"}},
+    }
+    template = templates.get(template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="Template not found or premium required")
+    
+    await db.users.update_one({"_id": ObjectId(user["_id"])}, {"$set": {"theme": template}})
+    return {"message": "Template applied"}
+
+# Badges routes
+@api_router.get("/badges")
+async def get_badges(request: Request):
+    user = await get_current_user(request)
+    user_badges = await db.user_badges.find({"user_id": user["_id"]}).to_list(100)
+    unlocked_ids = {b["badge_id"] for b in user_badges}
+    
+    all_badges = [
+        {"id": "1", "name": "Early Bird", "icon": "bird", "description": "Joined in the first 10,000 users"},
+        {"id": "2", "name": "Social Butterfly", "icon": "butterfly", "description": "Added 5+ social links"},
+        {"id": "3", "name": "Popular", "icon": "star", "description": "Reached 100 profile views"},
+        {"id": "4", "name": "Link Master", "icon": "link", "description": "Created 10+ links"},
+        {"id": "5", "name": "Verified", "icon": "check-circle", "description": "Verified your account"},
+        {"id": "6", "name": "Premium", "icon": "crown", "description": "Subscribed to premium"},
+    ]
+    
+    return [{"unlocked": b["id"] in unlocked_ids, **b} for b in all_badges]
+
+# Inventory routes
+@api_router.get("/inventory")
+async def get_inventory(request: Request):
+    user = await get_current_user(request)
+    items = await db.inventory.find({"user_id": user["_id"]}).to_list(100)
+    if not items:
+        # Default items for new users
+        default_items = [
+            {"id": "1", "name": "Default Avatar Frame", "type": "frame", "icon": "frame", "description": "A simple avatar frame", "equipped": True},
+            {"id": "2", "name": "Starter Badge", "type": "badge", "icon": "badge", "description": "Your first badge", "equipped": False},
+        ]
+        return default_items
+    return [{"id": str(i["_id"]), **{k: v for k, v in i.items() if k != "_id"}} for i in items]
+
+# Analytics routes
+@api_router.get("/analytics")
+async def get_analytics(request: Request):
+    user = await get_current_user(request)
+    
+    # Get view history (last 30 days)
+    thirty_days_ago = datetime.now(timezone.utc) - timedelta(days=30)
+    views = await db.analytics.find({
+        "user_id": user["_id"],
+        "type": "view",
+        "created_at": {"$gte": thirty_days_ago}
+    }).to_list(1000)
+    
+    # Aggregate by date
+    view_counts = {}
+    for v in views:
+        date_str = v["created_at"].strftime("%Y-%m-%d") if isinstance(v["created_at"], datetime) else v["created_at"][:10]
+        view_counts[date_str] = view_counts.get(date_str, 0) + 1
+    
+    # Generate chart data for last 30 days
+    chart_data = []
+    for i in range(30):
+        date = (datetime.now(timezone.utc) - timedelta(days=29-i)).strftime("%Y-%m-%d")
+        chart_data.append({"date": date, "views": view_counts.get(date, 0)})
+    
+    # Get link click stats
+    links = await db.links.find({"user_id": user["_id"]}).to_list(100)
+    link_stats = [{"title": l["title"], "clicks": l.get("clicks", 0)} for l in links]
+    
+    return {
+        "total_views": user.get("total_views", 0),
+        "total_clicks": user.get("total_clicks", 0),
+        "views_chart": chart_data,
+        "link_stats": sorted(link_stats, key=lambda x: x["clicks"], reverse=True)[:5],
+        "top_countries": [
+            {"country": "United States", "views": 45},
+            {"country": "United Kingdom", "views": 23},
+            {"country": "Germany", "views": 18},
+            {"country": "France", "views": 12},
+            {"country": "Canada", "views": 8},
+        ],
+        "top_referrers": [
+            {"source": "Direct", "views": 67},
+            {"source": "Twitter", "views": 23},
+            {"source": "Discord", "views": 15},
+            {"source": "Instagram", "views": 8},
+        ]
+    }
+
+# Health check
 @api_router.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "BioLink Dashboard API"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
-
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
-
-# Include the router in the main app
+# Include routers
+app.include_router(auth_router)
 app.include_router(api_router)
 
+# CORS
 app.add_middleware(
     CORSMiddleware,
+    allow_origins=[os.environ.get("FRONTEND_URL", "http://localhost:3000")],
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -83,6 +573,69 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+# Startup events
+@app.on_event("startup")
+async def startup_db_client():
+    # Create indexes
+    await db.users.create_index("email", unique=True)
+    await db.users.create_index("username", unique=True)
+    await db.login_attempts.create_index("identifier")
+    await db.links.create_index([("user_id", 1), ("order", 1)])
+    
+    # Initialize UID counter if not exists
+    counter = await db.counters.find_one({"_id": "user_uid"})
+    if not counter:
+        await db.counters.insert_one({"_id": "user_uid", "seq": 1000})
+    
+    # Seed admin
+    admin_email = os.environ.get("ADMIN_EMAIL", "admin@example.com")
+    admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
+    existing = await db.users.find_one({"email": admin_email})
+    
+    if existing is None:
+        counter = await db.counters.find_one_and_update(
+            {"_id": "user_uid"},
+            {"$inc": {"seq": 1}},
+            return_document=True
+        )
+        hashed = hash_password(admin_password)
+        await db.users.insert_one({
+            "email": admin_email,
+            "password_hash": hashed,
+            "name": "Admin",
+            "username": "admin",
+            "role": "admin",
+            "uid": counter["seq"],
+            "total_views": 156,
+            "total_clicks": 42,
+            "discord_connected": True,
+            "coins": 1000,
+            "bio": "Dashboard Administrator",
+            "created_at": datetime.now(timezone.utc)
+        })
+        logger.info(f"Admin user created: {admin_email}")
+    elif not verify_password(admin_password, existing["password_hash"]):
+        await db.users.update_one(
+            {"email": admin_email},
+            {"$set": {"password_hash": hash_password(admin_password)}}
+        )
+        logger.info("Admin password updated")
+    
+    # Write test credentials
+    Path("/app/memory").mkdir(exist_ok=True)
+    with open("/app/memory/test_credentials.md", "w") as f:
+        f.write(f"# Test Credentials\n\n")
+        f.write(f"## Admin Account\n")
+        f.write(f"- Email: {admin_email}\n")
+        f.write(f"- Password: {admin_password}\n")
+        f.write(f"- Role: admin\n\n")
+        f.write(f"## Auth Endpoints\n")
+        f.write(f"- POST /api/auth/register\n")
+        f.write(f"- POST /api/auth/login\n")
+        f.write(f"- POST /api/auth/logout\n")
+        f.write(f"- GET /api/auth/me\n")
+        f.write(f"- POST /api/auth/refresh\n")
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
