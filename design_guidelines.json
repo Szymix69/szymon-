@@ -1,0 +1,130 @@
+{
+  "theme": "dark",
+  "archetype": "5",
+  "archetype_name": "Jewel & Luxury / Dark Modern SaaS",
+  "emotional_tone": "Sleek, gamified, tech-forward, exclusive",
+  "design_philosophy": "High-contrast dark mode with glowing accents, crystal glassmorphism for layered surfaces, and bento-grid layouts to manage dense data cleanly.",
+  "colors": {
+    "background": {
+      "primary": "zinc-950",
+      "secondary": "zinc-900",
+      "tertiary": "zinc-800",
+      "hex_bg": "#09090b"
+    },
+    "text": {
+      "primary": "zinc-50",
+      "secondary": "zinc-400",
+      "muted": "zinc-500",
+      "accent": "white"
+    },
+    "accent": {
+      "primary": "violet-600",
+      "primary_hover": "violet-500",
+      "primary_glow": "rgba(139, 92, 246, 0.5)",
+      "secondary": "blue-500",
+      "discord": "#5865F2",
+      "success": "emerald-500",
+      "warning": "amber-500",
+      "danger": "rose-500"
+    },
+    "border": {
+      "default": "zinc-800",
+      "light": "zinc-700",
+      "glass": "rgba(255, 255, 255, 0.1)"
+    }
+  },
+  "typography": {
+    "heading_font": "Outfit",
+    "body_font": "Manrope",
+    "import_url": "https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Outfit:wght@300;400;500;600;700;800&display=swap",
+    "rules": {
+      "h1": "text-3xl sm:text-4xl lg:text-5xl font-outfit font-bold tracking-tight text-zinc-50",
+      "h2": "text-2xl sm:text-3xl font-outfit font-semibold tracking-tight text-zinc-50",
+      "h3": "text-xl sm:text-2xl font-outfit font-semibold text-zinc-50",
+      "h4": "text-lg font-outfit font-medium text-zinc-100",
+      "body": "text-base font-manrope font-normal text-zinc-400 leading-relaxed",
+      "small": "text-sm font-manrope font-medium text-zinc-500",
+      "overline": "text-xs font-outfit font-bold uppercase tracking-[0.2em] text-zinc-500"
+    }
+  },
+  "layout_and_spacing": {
+    "container_padding": "p-4 sm:p-6 lg:p-8",
+    "section_gap": "gap-8 lg:gap-12",
+    "grid_system": {
+      "bento": "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 md:gap-6",
+      "bento_spans": {
+        "hero_card": "col-span-1 md:col-span-2 lg:col-span-2",
+        "tall_card": "col-span-1 row-span-2",
+        "standard": "col-span-1"
+      }
+    },
+    "card_styles": {
+      "default": "bg-zinc-900/50 backdrop-blur-xl border border-zinc-800/50 rounded-2xl p-6 shadow-sm",
+      "glass": "bg-black/40 backdrop-blur-2xl border border-white/10 rounded-2xl p-6 shadow-[0_8px_32px_rgba(0,0,0,0.12)]",
+      "interactive": "bg-zinc-900 border border-zinc-800 rounded-xl p-4 transition-all duration-200 hover:border-violet-500/50 hover:bg-zinc-800/80 hover:-translate-y-0.5"
+    }
+  },
+  "motion_and_interaction": {
+    "hover_states": {
+      "buttons": "transition-all duration-200 hover:scale-[1.02] active:scale-[0.98]",
+      "cards": "transition-all duration-300 hover:border-white/20 hover:shadow-[0_0_20px_rgba(255,255,255,0.05)]",
+      "links": "transition-colors duration-200 hover:text-white"
+    },
+    "animations": {
+      "page_enter": "animate-in fade-in slide-in-from-bottom-4 duration-500 ease-out",
+      "stagger_children": "delay-[calc(var(--index)*100ms)]"
+    }
+  },
+  "components": {
+    "buttons": {
+      "primary": "bg-violet-600 text-white hover:bg-violet-500 shadow-[0_0_15px_rgba(139,92,246,0.3)] hover:shadow-[0_0_25px_rgba(139,92,246,0.5)] border-none rounded-lg font-outfit font-medium",
+      "secondary": "bg-zinc-800 text-zinc-100 hover:bg-zinc-700 border border-zinc-700 rounded-lg font-outfit",
+      "ghost": "bg-transparent text-zinc-400 hover:text-zinc-50 hover:bg-zinc-800/50 rounded-lg font-outfit"
+    },
+    "inputs": {
+      "default": "bg-zinc-900/50 border border-zinc-800 focus:border-violet-500 focus:ring-1 focus:ring-violet-500 rounded-lg text-zinc-100 placeholder:text-zinc-600"
+    },
+    "navigation": {
+      "sidebar": "w-64 bg-zinc-950 border-r border-zinc-800/50 h-screen sticky top-0 flex flex-col",
+      "nav_item": "flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors text-zinc-400 hover:text-zinc-50 hover:bg-zinc-900",
+      "nav_item_active": "flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium bg-zinc-800/80 text-zinc-50 border border-zinc-700/50"
+    }
+  },
+  "icons": {
+    "library": "@phosphor-icons/react",
+    "usage": "Use Phosphor icons with weight='duotone' for sidebar and key features, weight='regular' for UI elements."
+  },
+  "media": {
+    "image_urls": [
+      {
+        "url": "https://images.unsplash.com/photo-1743247299142-8f1c919776c4?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzMjV8MHwxfHNlYXJjaHwxfHxjb29sJTIwM2QlMjBhdmF0YXIlMjBwb3J0cmFpdHxlbnwwfHx8fDE3NzQ4MjIzMzV8MA&ixlib=rb-4.1.0&q=85",
+        "description": "3D Sculpted Head Avatar",
+        "category": "user_avatar_placeholder"
+      },
+      {
+        "url": "https://images.unsplash.com/photo-1762009365851-c5b5b1aae3b9?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NTYxOTF8MHwxfHNlYXJjaHwyfHxhYnN0cmFjdCUyMGRhcmslMjBuZW9uJTIwZ2xvd3xlbnwwfHx8fDE3NzQ4MjIzMzZ8MA&ixlib=rb-4.1.0&q=85",
+        "description": "Abstract dark neon glow",
+        "category": "premium_banner_background"
+      }
+    ]
+  },
+  "page_structures": {
+    "app_shell": "Sidebar on left (hidden on mobile with hamburger), Top header with user profile dropdown, Main content area with max-w-7xl constraint.",
+    "overview_dashboard": {
+      "row_1": "4 Bento Cards: Username, UID, Total Views, Total Clicks. Use Phosphor icons with glowing backgrounds.",
+      "row_2": "Profile Completion Progress: 2-column span card. Progress bar, checklist of remaining tasks (e.g., 'Add a bio', 'Connect Discord').",
+      "row_3": "Account Info (Discord integration UI) and Coins Balance Card. Use the premium_banner_background as a subtle overlay for the Coins card to make it pop."
+    },
+    "analytics_view": "Shadcn AreaChart for Views over 30 days. Cards for top countries, top referrers.",
+    "links_management": "Draggable list UI. Each row is a glassmorphic card with drag handle, icon, title, url, toggle switch, edit/delete buttons.",
+    "customize_view": "Avatar uploader (circular with hover state), bio textarea, simple theme picker (grid of color circles)."
+  },
+  "instructions_to_main_agent": [
+    "Install and use @phosphor-icons/react for all icons to maintain the 'gamer/tech' aesthetic.",
+    "Use standard Tailwind CSS and HTML elements mapped to Shadcn UI logic where applicable.",
+    "Ensure the dashboard is mobile-responsive. Use grid-cols-1 on mobile, scaling up to grid-cols-4 on lg screens.",
+    "For the dashboard cards, rely on the 'card_styles.glass' or 'card_styles.default' classes for the sleek, frosted look.",
+    "In the Overview section, implement the 'Coins/Currency system card' and 'Premium upgrade prompt' with a subtle glowing border or the provided background image to make it stand out.",
+    "Include 'data-testid' on all buttons, links, and forms for testing."
+  ]
+}
