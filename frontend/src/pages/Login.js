@@ -1,10 +1,13 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { Eye, EyeSlash, Cube, GoogleLogo } from '@phosphor-icons/react';
+import { Eye, EyeSlash, Cube, DiscordLogo } from '@phosphor-icons/react';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
+import axios from 'axios';
+
+const API = process.env.REACT_APP_BACKEND_URL;
 
 export default function Login() {
   const [email, setEmail] = useState('');
@@ -30,10 +33,13 @@ export default function Login() {
     setLoading(false);
   };
 
-  const handleGoogleLogin = () => {
-    // REMINDER: DO NOT HARDCODE THE URL, OR ADD ANY FALLBACKS OR REDIRECT URLS, THIS BREAKS THE AUTH
-    const redirectUrl = window.location.origin + '/dashboard';
-    window.location.href = `https://auth.emergentagent.com/?redirect=${encodeURIComponent(redirectUrl)}`;
+  const handleDiscordLogin = async () => {
+    try {
+      const { data } = await axios.get(`${API}/api/auth/discord/url`);
+      window.location.href = data.url;
+    } catch (error) {
+      setError('Failed to initiate Discord login');
+    }
   };
 
   return (
@@ -60,15 +66,15 @@ export default function Login() {
             </div>
           )}
 
-          {/* Google OAuth Button */}
+          {/* Discord OAuth Button */}
           <Button
             type="button"
-            onClick={handleGoogleLogin}
-            className="w-full mb-4 bg-white hover:bg-gray-100 text-gray-900 font-medium flex items-center justify-center gap-3 py-2.5"
-            data-testid="google-login-btn"
+            onClick={handleDiscordLogin}
+            className="w-full mb-4 bg-[#5865F2] hover:bg-[#4752C4] text-white font-medium flex items-center justify-center gap-3 py-2.5"
+            data-testid="discord-login-btn"
           >
-            <GoogleLogo size={20} weight="bold" />
-            Continue with Google
+            <DiscordLogo size={20} weight="fill" />
+            Continue with Discord
           </Button>
 
           {/* Divider */}

@@ -1,5 +1,5 @@
-import React, { useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { Cube } from '@phosphor-icons/react';
@@ -8,8 +8,10 @@ const API = process.env.REACT_APP_BACKEND_URL;
 
 export default function AuthCallback() {
   const navigate = useNavigate();
-  const { updateUser, checkAuth } = useAuth();
+  const [searchParams] = useSearchParams();
+  const { updateUser } = useAuth();
   const hasProcessed = useRef(false);
+  const [error, setError] = useState(null);
 
   useEffect(() => {
     // Prevent double processing in StrictMode
@@ -17,36 +19,34 @@ export default function AuthCallback() {
     hasProcessed.current = true;
 
     const processOAuth = async () => {
-      const hash = window.location.hash;
-      const sessionIdMatch = hash.match(/session_id=([^&]+)/);
+      const code = searchParams.get('code');
       
-      if (!sessionIdMatch) {
-        navigate('/login');
+      if (!code) {
+        setError('No authorization code received');
+        setTimeout(() => navigate('/login'), 2000);
         return;
       }
 
-      const sessionId = sessionIdMatch[1];
-
       try {
         const { data } = await axios.post(
-          `${API}/api/auth/google/session`,
-          { session_id: sessionId },
+          `${API}/api/auth/discord/callback`,
+          { code },
           { withCredentials: true }
         );
         
         updateUser(data);
         
-        // Clear hash and navigate to dashboard
-        window.history.replaceState(null, '', '/dashboard');
+        // Navigate to dashboard
         navigate('/dashboard', { state: { user: data }, replace: true });
       } catch (error) {
         console.error('OAuth error:', error);
-        navigate('/login');
+        setError(error.response?.data?.detail || 'Authentication failed');
+        setTimeout(() => navigate('/login'), 2000);
       }
     };
 
     processOAuth();
-  }, [navigate, updateUser, checkAuth]);
+  }, [navigate, updateUser, searchParams]);
 
   return (
     <div className="min-h-screen bg-zinc-950 flex items-center justify-center">
@@ -54,7 +54,14 @@ export default function AuthCallback() {
         <div className="w-12 h-12 bg-violet-600 rounded-xl flex items-center justify-center mx-auto mb-4 animate-pulse">
           <Cube size={28} weight="duotone" className="text-white" />
         </div>
-        <p className="text-zinc-400">Signing you in...</p>
+        {error ? (
+          <div>
+            <p className="text-rose-400 mb-2">{error}</p>
+            <p className="text-zinc-500">Redirecting to login...</p>
+          </div>
+        ) : (
+          <p className="text-zinc-400">Signing you in with Discord...</p>
+        )}
       </div>
     </div>
   );

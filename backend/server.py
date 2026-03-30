@@ -2,7 +2,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, UploadFile, File, Header, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, HTMLResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import ObjectId
@@ -11,12 +11,13 @@ import logging
 import bcrypt
 import jwt
 import requests
-import io
+import httpx
 from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr
 from typing import List, Optional
 import uuid
 from datetime import datetime, timezone, timedelta
+from urllib.parse import urlencode
 
 ROOT_DIR = Path(__file__).parent
 
@@ -30,6 +31,12 @@ JWT_ALGORITHM = "HS256"
 
 def get_jwt_secret() -> str:
     return os.environ["JWT_SECRET"]
+
+# Discord OAuth Config
+DISCORD_CLIENT_ID = os.environ.get("DISCORD_CLIENT_ID")
+DISCORD_CLIENT_SECRET = os.environ.get("DISCORD_CLIENT_SECRET")
+DISCORD_REDIRECT_URI = os.environ.get("DISCORD_REDIRECT_URI")
+DISCORD_API_URL = "https://discord.com/api/v10"
 
 # ============ Object Storage Integration ============
 STORAGE_URL = "https://integrations.emergentagent.com/objstore/api/v1/storage"
@@ -120,7 +127,6 @@ auth_router = APIRouter(prefix="/api/auth")
 class UserRegister(BaseModel):
     email: EmailStr
     password: str
-    name: str
     username: str
 
 class UserLogin(BaseModel):
@@ -161,9 +167,12 @@ class PageCreate(BaseModel):
     content: str
     enabled: bool = True
 
+class DiscordCallback(BaseModel):
+    code: str
+
 # Auth helper
 async def get_current_user(request: Request) -> dict:
-    # Check for session_token (Google OAuth) first
+    # Check for session_token (Discord OAuth) first
     session_token = request.cookies.get("session_token")
     if session_token:
         session = await db.user_sessions.find_one({"session_token": session_token})
@@ -206,8 +215,8 @@ async def get_current_user(request: Request) -> dict:
 def serialize_user(user: dict) -> dict:
     return {
         "id": str(user["_id"]) if "_id" in user else user.get("id", ""),
-        "email": user["email"],
-        "name": user["name"],
+        "email": user.get("email", ""),
+        "name": user.get("name", user.get("username", "")),
         "username": user["username"],
         "role": user.get("role", "user"),
         "avatar": user.get("avatar"),
@@ -216,88 +225,135 @@ def serialize_user(user: dict) -> dict:
         "total_views": user.get("total_views", 0),
         "total_clicks": user.get("total_clicks", 0),
         "discord_connected": user.get("discord_connected", False),
-        "google_connected": user.get("google_connected", False),
+        "discord_id": user.get("discord_id"),
+        "discord_username": user.get("discord_username"),
         "coins": user.get("coins", 0),
         "created_at": user.get("created_at", datetime.now(timezone.utc)).isoformat() if isinstance(user.get("created_at"), datetime) else str(user.get("created_at", ""))
     }
 
-# ============ Google OAuth Routes ============
-@auth_router.post("/google/session")
-async def google_oauth_session(request: Request, response: Response):
-    """Exchange session_id for user session"""
-    body = await request.json()
-    session_id = body.get("session_id")
+# ============ Discord OAuth Routes ============
+@auth_router.get("/discord/url")
+async def get_discord_oauth_url():
+    """Get Discord OAuth URL for login"""
+    params = {
+        "client_id": DISCORD_CLIENT_ID,
+        "redirect_uri": DISCORD_REDIRECT_URI,
+        "response_type": "code",
+        "scope": "identify email"
+    }
+    url = f"https://discord.com/oauth2/authorize?{urlencode(params)}"
+    return {"url": url}
+
+@auth_router.post("/discord/callback")
+async def discord_oauth_callback(data: DiscordCallback, response: Response):
+    """Exchange Discord code for user session"""
+    code = data.code
     
-    if not session_id:
-        raise HTTPException(status_code=400, detail="session_id required")
-    
-    # Call Emergent Auth to get user data
-    try:
-        auth_resp = requests.get(
-            "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data",
-            headers={"X-Session-ID": session_id},
-            timeout=30
+    # Exchange code for token
+    async with httpx.AsyncClient() as client:
+        token_response = await client.post(
+            f"{DISCORD_API_URL}/oauth2/token",
+            data={
+                "client_id": DISCORD_CLIENT_ID,
+                "client_secret": DISCORD_CLIENT_SECRET,
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": DISCORD_REDIRECT_URI
+            },
+            headers={"Content-Type": "application/x-www-form-urlencoded"}
         )
-        auth_resp.raise_for_status()
-        oauth_data = auth_resp.json()
-    except Exception as e:
-        logging.error(f"Google OAuth failed: {e}")
-        raise HTTPException(status_code=401, detail="OAuth authentication failed")
+        
+        if token_response.status_code != 200:
+            logging.error(f"Discord token error: {token_response.text}")
+            raise HTTPException(status_code=401, detail="Failed to authenticate with Discord")
+        
+        token_data = token_response.json()
+        access_token = token_data["access_token"]
+        
+        # Get user info
+        user_response = await client.get(
+            f"{DISCORD_API_URL}/users/@me",
+            headers={"Authorization": f"Bearer {access_token}"}
+        )
+        
+        if user_response.status_code != 200:
+            raise HTTPException(status_code=401, detail="Failed to get Discord user info")
+        
+        discord_user = user_response.json()
     
-    email = oauth_data["email"].lower()
-    name = oauth_data.get("name", email.split("@")[0])
-    picture = oauth_data.get("picture")
-    session_token = oauth_data["session_token"]
+    discord_id = discord_user["id"]
+    discord_username = discord_user["username"]
+    discord_email = discord_user.get("email", f"{discord_id}@discord.user")
+    discord_avatar = f"https://cdn.discordapp.com/avatars/{discord_id}/{discord_user.get('avatar')}.png" if discord_user.get("avatar") else None
     
     # Find or create user
-    existing = await db.users.find_one({"email": email})
+    existing = await db.users.find_one({"discord_id": discord_id})
     
     if existing:
-        # Update user with Google info
+        # Update user with latest Discord info
         await db.users.update_one(
-            {"email": email},
+            {"discord_id": discord_id},
             {"$set": {
-                "google_connected": True,
-                "avatar": picture or existing.get("avatar"),
-                "name": name or existing.get("name")
+                "discord_connected": True,
+                "discord_username": discord_username,
+                "avatar": discord_avatar or existing.get("avatar"),
             }}
         )
         user_id = str(existing["_id"])
     else:
-        # Create new user
-        counter = await db.counters.find_one_and_update(
-            {"_id": "user_uid"},
-            {"$inc": {"seq": 1}},
-            upsert=True,
-            return_document=True
-        )
-        uid = counter["seq"] if counter else 1
-        
-        username = email.split("@")[0].lower().replace(".", "")
-        # Ensure unique username
-        base_username = username
-        counter_num = 1
-        while await db.users.find_one({"username": username}):
-            username = f"{base_username}{counter_num}"
-            counter_num += 1
-        
-        user_doc = {
-            "email": email,
-            "password_hash": "",  # No password for OAuth users
-            "name": name,
-            "username": username,
-            "role": "user",
-            "uid": uid,
-            "total_views": 0,
-            "total_clicks": 0,
-            "discord_connected": False,
-            "google_connected": True,
-            "coins": 100,
-            "avatar": picture,
-            "created_at": datetime.now(timezone.utc)
-        }
-        result = await db.users.insert_one(user_doc)
-        user_id = str(result.inserted_id)
+        # Check if email exists
+        existing_email = await db.users.find_one({"email": discord_email.lower()})
+        if existing_email:
+            # Link Discord to existing account
+            await db.users.update_one(
+                {"email": discord_email.lower()},
+                {"$set": {
+                    "discord_id": discord_id,
+                    "discord_connected": True,
+                    "discord_username": discord_username,
+                    "avatar": discord_avatar or existing_email.get("avatar"),
+                }}
+            )
+            user_id = str(existing_email["_id"])
+        else:
+            # Create new user
+            counter = await db.counters.find_one_and_update(
+                {"_id": "user_uid"},
+                {"$inc": {"seq": 1}},
+                upsert=True,
+                return_document=True
+            )
+            uid = counter["seq"] if counter else 1
+            
+            # Generate unique username
+            username = discord_username.lower().replace(" ", "").replace("#", "")
+            base_username = username
+            counter_num = 1
+            while await db.users.find_one({"username": username}):
+                username = f"{base_username}{counter_num}"
+                counter_num += 1
+            
+            user_doc = {
+                "email": discord_email.lower(),
+                "password_hash": "",
+                "name": discord_username,
+                "username": username,
+                "role": "user",
+                "uid": uid,
+                "total_views": 0,
+                "total_clicks": 0,
+                "discord_id": discord_id,
+                "discord_connected": True,
+                "discord_username": discord_username,
+                "coins": 100,
+                "avatar": discord_avatar,
+                "created_at": datetime.now(timezone.utc)
+            }
+            result = await db.users.insert_one(user_doc)
+            user_id = str(result.inserted_id)
+    
+    # Create session token
+    session_token = f"discord_{uuid.uuid4().hex}"
     
     # Store session
     await db.user_sessions.insert_one({
@@ -345,14 +401,13 @@ async def register(data: UserRegister, response: Response):
     user_doc = {
         "email": email,
         "password_hash": hashed,
-        "name": data.name,
+        "name": data.username,  # Use username as name
         "username": data.username.lower(),
         "role": "user",
         "uid": uid,
         "total_views": 0,
         "total_clicks": 0,
         "discord_connected": False,
-        "google_connected": False,
         "coins": 100,
         "created_at": datetime.now(timezone.utc)
     }
@@ -390,9 +445,9 @@ async def login(data: UserLogin, request: Request, response: Response):
         )
         raise HTTPException(status_code=401, detail="Invalid credentials")
     
-    # Check if user has password (OAuth users may not)
+    # Check if user has password (Discord-only users may not)
     if not user.get("password_hash"):
-        raise HTTPException(status_code=401, detail="Please sign in with Google")
+        raise HTTPException(status_code=401, detail="Please sign in with Discord")
     
     if not verify_password(data.password, user["password_hash"]):
         await db.login_attempts.update_one(
@@ -414,7 +469,6 @@ async def login(data: UserLogin, request: Request, response: Response):
 
 @auth_router.post("/logout")
 async def logout(request: Request, response: Response):
-    # Delete session if exists
     session_token = request.cookies.get("session_token")
     if session_token:
         await db.user_sessions.delete_one({"session_token": session_token})
@@ -451,22 +505,49 @@ async def refresh_token_endpoint(request: Request, response: Response):
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid token")
 
+# ============ Public Profile Route ============
+@api_router.get("/u/{username}")
+async def get_public_profile_data(username: str):
+    """Get public profile data for a user"""
+    user = await db.users.find_one({"username": username.lower()})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Increment views
+    await db.users.update_one({"_id": user["_id"]}, {"$inc": {"total_views": 1}})
+    
+    # Get user's links
+    links = await db.links.find({"user_id": str(user["_id"]), "enabled": True}).sort("order", 1).to_list(100)
+    links_data = [{"id": str(l["_id"]), "title": l["title"], "url": l["url"], "icon": l.get("icon", "link")} for l in links]
+    
+    # Get user's socials
+    socials = await db.socials.find({"user_id": str(user["_id"]), "enabled": True}).to_list(100)
+    socials_data = [{"platform": s["platform"], "username": s["username"], "url": s["url"]} for s in socials]
+    
+    return {
+        "username": user["username"],
+        "name": user.get("name", user["username"]),
+        "bio": user.get("bio"),
+        "avatar": user.get("avatar"),
+        "discord_username": user.get("discord_username"),
+        "links": links_data,
+        "socials": socials_data,
+        "total_views": user.get("total_views", 0)
+    }
+
 # ============ File Upload Routes ============
 @api_router.post("/upload/avatar")
 async def upload_avatar(request: Request, file: UploadFile = File(...)):
     user = await get_current_user(request)
     
-    # Validate file type
     ext = file.filename.split(".")[-1].lower() if "." in file.filename else "bin"
     if ext not in ["jpg", "jpeg", "png", "gif", "webp"]:
         raise HTTPException(status_code=400, detail="Invalid file type. Allowed: jpg, jpeg, png, gif, webp")
     
-    # Read file
     data = await file.read()
-    if len(data) > 5 * 1024 * 1024:  # 5MB limit
+    if len(data) > 5 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="File too large. Max 5MB")
     
-    # Upload to storage
     path = f"{APP_NAME}/avatars/{user['_id']}/{uuid.uuid4()}.{ext}"
     content_type = MIME_TYPES.get(ext, "application/octet-stream")
     
@@ -476,7 +557,6 @@ async def upload_avatar(request: Request, file: UploadFile = File(...)):
         logging.error(f"Upload failed: {e}")
         raise HTTPException(status_code=500, detail="Upload failed")
     
-    # Store in DB
     file_doc = {
         "user_id": user["_id"],
         "storage_path": result["path"],
@@ -489,7 +569,6 @@ async def upload_avatar(request: Request, file: UploadFile = File(...)):
     }
     await db.files.insert_one(file_doc)
     
-    # Update user avatar
     avatar_url = f"/api/files/{result['path']}"
     await db.users.update_one({"_id": ObjectId(user["_id"])}, {"$set": {"avatar": avatar_url}})
     
@@ -504,7 +583,7 @@ async def upload_image(request: Request, file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Invalid file type")
     
     data = await file.read()
-    if len(data) > 10 * 1024 * 1024:  # 10MB limit
+    if len(data) > 10 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="File too large. Max 10MB")
     
     path = f"{APP_NAME}/images/{user['_id']}/{uuid.uuid4()}.{ext}"
@@ -532,7 +611,6 @@ async def upload_image(request: Request, file: UploadFile = File(...)):
 
 @api_router.get("/files/{path:path}")
 async def get_file(path: str, request: Request):
-    # Find file record
     record = await db.files.find_one({"storage_path": path, "is_deleted": False})
     if not record:
         raise HTTPException(status_code=404, detail="File not found")
@@ -581,7 +659,7 @@ async def update_profile(data: ProfileUpdate, request: Request):
     return serialize_user(updated_user)
 
 @api_router.get("/profile/{username}")
-async def get_public_profile(username: str):
+async def get_profile_by_username(username: str):
     user = await db.users.find_one({"username": username.lower()})
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -593,7 +671,7 @@ async def get_public_profile(username: str):
     
     return {
         "username": user["username"],
-        "name": user["name"],
+        "name": user.get("name", user["username"]),
         "bio": user.get("bio"),
         "avatar": user.get("avatar"),
         "links": links,
@@ -610,7 +688,6 @@ async def get_links(request: Request):
 @api_router.post("/links")
 async def create_link(data: LinkCreate, request: Request):
     user = await get_current_user(request)
-    # Get max order
     max_link = await db.links.find_one({"user_id": user["_id"]}, sort=[("order", -1)])
     next_order = (max_link["order"] + 1) if max_link else 0
     
@@ -647,7 +724,6 @@ async def delete_link(link_id: str, request: Request):
 
 @api_router.post("/links/reorder")
 async def reorder_links(data: LinkReorder, request: Request):
-    """Reorder links based on new order"""
     user = await get_current_user(request)
     
     for index, link_id in enumerate(data.link_ids):
@@ -833,10 +909,10 @@ async def root():
 app.include_router(auth_router)
 app.include_router(api_router)
 
-# CORS
+# CORS - Allow all origins for OAuth flow
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[os.environ.get("FRONTEND_URL", "http://localhost:3000")],
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -852,16 +928,15 @@ logger = logging.getLogger(__name__)
 # Startup events
 @app.on_event("startup")
 async def startup_db_client():
-    # Initialize storage
     try:
         init_storage()
         logger.info("Storage initialized")
     except Exception as e:
         logger.error(f"Storage init failed: {e}")
     
-    # Create indexes
     await db.users.create_index("email", unique=True)
     await db.users.create_index("username", unique=True)
+    await db.users.create_index("discord_id", sparse=True)
     await db.login_attempts.create_index("identifier")
     await db.links.create_index([("user_id", 1), ("order", 1)])
     await db.user_sessions.create_index("session_token")
@@ -871,7 +946,6 @@ async def startup_db_client():
     if not counter:
         await db.counters.insert_one({"_id": "user_uid", "seq": 1000})
     
-    # Seed admin
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@example.com")
     admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
     existing = await db.users.find_one({"email": admin_email})
@@ -892,14 +966,13 @@ async def startup_db_client():
             "uid": counter["seq"],
             "total_views": 156,
             "total_clicks": 42,
-            "discord_connected": True,
-            "google_connected": False,
+            "discord_connected": False,
             "coins": 1000,
             "bio": "Dashboard Administrator",
             "created_at": datetime.now(timezone.utc)
         })
         logger.info(f"Admin user created: {admin_email}")
-    elif not verify_password(admin_password, existing["password_hash"]):
+    elif existing.get("password_hash") and not verify_password(admin_password, existing["password_hash"]):
         await db.users.update_one(
             {"email": admin_email},
             {"$set": {"password_hash": hash_password(admin_password)}}
@@ -919,11 +992,10 @@ async def startup_db_client():
         f.write(f"- POST /api/auth/logout\n")
         f.write(f"- GET /api/auth/me\n")
         f.write(f"- POST /api/auth/refresh\n")
-        f.write(f"- POST /api/auth/google/session (Google OAuth)\n\n")
-        f.write(f"## File Upload\n")
-        f.write(f"- POST /api/upload/avatar\n")
-        f.write(f"- POST /api/upload/image\n")
-        f.write(f"- GET /api/files/{{path}}\n")
+        f.write(f"- GET /api/auth/discord/url (Discord OAuth URL)\n")
+        f.write(f"- POST /api/auth/discord/callback (Discord OAuth callback)\n\n")
+        f.write(f"## Public Profile\n")
+        f.write(f"- GET /api/u/{{username}}\n")
 
 @app.on_event("shutdown")
 async def shutdown_db_client():

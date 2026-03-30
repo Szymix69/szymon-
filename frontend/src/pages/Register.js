@@ -1,14 +1,16 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { Eye, EyeSlash, Cube, GoogleLogo } from '@phosphor-icons/react';
+import { Eye, EyeSlash, Cube, DiscordLogo } from '@phosphor-icons/react';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
+import axios from 'axios';
+
+const API = process.env.REACT_APP_BACKEND_URL;
 
 export default function Register() {
   const [formData, setFormData] = useState({
-    name: '',
     username: '',
     email: '',
     password: '',
@@ -45,7 +47,7 @@ export default function Register() {
 
     setLoading(true);
 
-    const result = await register(formData.email, formData.password, formData.name, formData.username);
+    const result = await register(formData.email, formData.password, formData.username);
     
     if (result.success) {
       navigate('/dashboard');
@@ -55,10 +57,13 @@ export default function Register() {
     setLoading(false);
   };
 
-  const handleGoogleLogin = () => {
-    // REMINDER: DO NOT HARDCODE THE URL, OR ADD ANY FALLBACKS OR REDIRECT URLS, THIS BREAKS THE AUTH
-    const redirectUrl = window.location.origin + '/dashboard';
-    window.location.href = `https://auth.emergentagent.com/?redirect=${encodeURIComponent(redirectUrl)}`;
+  const handleDiscordLogin = async () => {
+    try {
+      const { data } = await axios.get(`${API}/api/auth/discord/url`);
+      window.location.href = data.url;
+    } catch (error) {
+      setError('Failed to initiate Discord login');
+    }
   };
 
   return (
@@ -85,15 +90,15 @@ export default function Register() {
             </div>
           )}
 
-          {/* Google OAuth Button */}
+          {/* Discord OAuth Button */}
           <Button
             type="button"
-            onClick={handleGoogleLogin}
-            className="w-full mb-4 bg-white hover:bg-gray-100 text-gray-900 font-medium flex items-center justify-center gap-3 py-2.5"
-            data-testid="google-register-btn"
+            onClick={handleDiscordLogin}
+            className="w-full mb-4 bg-[#5865F2] hover:bg-[#4752C4] text-white font-medium flex items-center justify-center gap-3 py-2.5"
+            data-testid="discord-register-btn"
           >
-            <GoogleLogo size={20} weight="bold" />
-            Continue with Google
+            <DiscordLogo size={20} weight="fill" />
+            Continue with Discord
           </Button>
 
           {/* Divider */}
@@ -107,35 +112,19 @@ export default function Register() {
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label htmlFor="name" className="text-zinc-300">Name</Label>
-                <Input
-                  id="name"
-                  name="name"
-                  type="text"
-                  value={formData.name}
-                  onChange={handleChange}
-                  placeholder="John Doe"
-                  className="input-default"
-                  data-testid="register-name"
-                  required
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="username" className="text-zinc-300">Username</Label>
-                <Input
-                  id="username"
-                  name="username"
-                  type="text"
-                  value={formData.username}
-                  onChange={handleChange}
-                  placeholder="johndoe"
-                  className="input-default"
-                  data-testid="register-username"
-                  required
-                />
-              </div>
+            <div className="space-y-2">
+              <Label htmlFor="username" className="text-zinc-300">Username</Label>
+              <Input
+                id="username"
+                name="username"
+                type="text"
+                value={formData.username}
+                onChange={handleChange}
+                placeholder="johndoe"
+                className="input-default"
+                data-testid="register-username"
+                required
+              />
             </div>
 
             <div className="space-y-2">
