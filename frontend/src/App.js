@@ -7,6 +7,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import Login from './pages/Login';
 import Register from './pages/Register';
 import AuthCallback from './pages/AuthCallback';
+import PublicProfile from './pages/PublicProfile';
 import DashboardLayout from './layouts/DashboardLayout';
 import Overview from './pages/Overview';
 import Analytics from './pages/Analytics';
@@ -66,20 +67,18 @@ function PublicRoute({ children }) {
   return children;
 }
 
-// Main router component
-function AppRouter() {
-  const location = useLocation();
-
-  // Check URL fragment (not query params) for session_id - process FIRST before checking existing session
-  if (location.hash?.includes('session_id=')) {
-    return <AuthCallback />;
-  }
-
+function AppRoutes() {
   return (
     <Routes>
       {/* Public Routes */}
       <Route path="/login" element={<PublicRoute><Login /></PublicRoute>} />
       <Route path="/register" element={<PublicRoute><Register /></PublicRoute>} />
+      
+      {/* OAuth Callback */}
+      <Route path="/auth/callback" element={<AuthCallback />} />
+      
+      {/* Public Profile */}
+      <Route path="/u/:username" element={<PublicProfile />} />
 
       {/* Protected Dashboard Routes */}
       <Route path="/dashboard" element={<ProtectedRoute><DashboardLayout /></ProtectedRoute>}>
@@ -119,7 +118,7 @@ function App() {
             },
           }}
         />
-        <AppRouter />
+        <AppRoutes />
       </AuthProvider>
     </BrowserRouter>
   );

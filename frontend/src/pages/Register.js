@@ -59,7 +59,8 @@ export default function Register() {
 
   const handleDiscordLogin = async () => {
     try {
-      const { data } = await axios.get(`${API}/api/auth/discord/url`);
+      const redirectUri = `${window.location.origin}/auth/callback`;
+      const { data } = await axios.get(`${API}/api/auth/discord/url?redirect_uri=${encodeURIComponent(redirectUri)}`);
       window.location.href = data.url;
     } catch (error) {
       setError('Failed to initiate Discord login');

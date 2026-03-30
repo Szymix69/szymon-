@@ -28,9 +28,10 @@ export default function AuthCallback() {
       }
 
       try {
+        const redirectUri = `${window.location.origin}/auth/callback`;
         const { data } = await axios.post(
           `${API}/api/auth/discord/callback`,
-          { code },
+          { code, redirect_uri: redirectUri },
           { withCredentials: true }
         );
         

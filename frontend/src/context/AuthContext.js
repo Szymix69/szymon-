@@ -20,9 +20,8 @@ export function AuthProvider({ children }) {
   const [loading, setLoading] = useState(true);
 
   const checkAuth = useCallback(async () => {
-    // CRITICAL: If returning from OAuth callback, skip the /me check.
-    // AuthCallback will exchange the session_id and establish the session first.
-    if (window.location.hash?.includes('session_id=')) {
+    // Skip auth check on callback page - it will handle its own auth
+    if (window.location.pathname === '/auth/callback') {
       setLoading(false);
       return;
     }
@@ -62,11 +61,11 @@ export function AuthProvider({ children }) {
     }
   };
 
-  const register = async (email, password, name, username) => {
+  const register = async (email, password, username) => {
     try {
       const { data } = await axios.post(
         `${API}/api/auth/register`,
-        { email, password, name, username },
+        { email, password, username },
         { withCredentials: true }
       );
       setUser(data);

@@ -169,6 +169,7 @@ class PageCreate(BaseModel):
 
 class DiscordCallback(BaseModel):
     code: str
+    redirect_uri: Optional[str] = None
 
 # Auth helper
 async def get_current_user(request: Request) -> dict:
@@ -233,21 +234,25 @@ def serialize_user(user: dict) -> dict:
 
 # ============ Discord OAuth Routes ============
 @auth_router.get("/discord/url")
-async def get_discord_oauth_url():
+async def get_discord_oauth_url(redirect_uri: str = Query(None)):
     """Get Discord OAuth URL for login"""
+    # Use dynamic redirect URI from frontend, fallback to env
+    actual_redirect_uri = redirect_uri or DISCORD_REDIRECT_URI
     params = {
         "client_id": DISCORD_CLIENT_ID,
-        "redirect_uri": DISCORD_REDIRECT_URI,
+        "redirect_uri": actual_redirect_uri,
         "response_type": "code",
         "scope": "identify email"
     }
     url = f"https://discord.com/oauth2/authorize?{urlencode(params)}"
-    return {"url": url}
+    return {"url": url, "redirect_uri": actual_redirect_uri}
 
 @auth_router.post("/discord/callback")
 async def discord_oauth_callback(data: DiscordCallback, response: Response):
     """Exchange Discord code for user session"""
     code = data.code
+    # Use dynamic redirect URI from frontend, fallback to env
+    redirect_uri = data.redirect_uri or DISCORD_REDIRECT_URI
     
     # Exchange code for token
     async with httpx.AsyncClient() as client:
@@ -258,7 +263,7 @@ async def discord_oauth_callback(data: DiscordCallback, response: Response):
                 "client_secret": DISCORD_CLIENT_SECRET,
                 "grant_type": "authorization_code",
                 "code": code,
-                "redirect_uri": DISCORD_REDIRECT_URI
+                "redirect_uri": redirect_uri
             },
             headers={"Content-Type": "application/x-www-form-urlencoded"}
         )
